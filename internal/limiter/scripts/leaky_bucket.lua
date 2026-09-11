@@ -1,26 +1,46 @@
--- KEYS[1] = key, ARGV[1] = now_ms, ARGV[2] = capacity, ARGV[3] = leak_rate_per_sec
-local bucket = redis.call("HMGET", KEYS[1], "queue_level", "last_leak")
-local queue_level = tonumber(bucket[1])
-local last_leak = tonumber(bucket[2])
-if queue_level == nil then
-    queue_level = 0
-    last_leak = tonumber(ARGV[1])
+-- Leaky bucket (queue-level formulation).
+--   KEYS[1] = bucket hash key
+--   ARGV[1] = now_ms           (integer)
+--   ARGV[2] = capacity         (number, > 0)
+--   ARGV[3] = leak_per_sec     (number, > 0)
+-- Returns { allowed, whole_slots_remaining, reset_ms }
+--
+-- The queue drains at a constant rate regardless of arrival pattern, which
+-- enforces a smooth outflow: unlike a token bucket, saved-up idle time does
+-- not buy a burst beyond the queue depth.
+local now      = tonumber(ARGV[1])
+local capacity = tonumber(ARGV[2])
+local leak     = tonumber(ARGV[3])
+
+local bucket = redis.call("HMGET", KEYS[1], "level", "ts")
+local level  = tonumber(bucket[1])
+local last   = tonumber(bucket[2])
+
+if level == nil or last == nil then
+    level = 0
+    last  = now
 end
-local delta_ms = math.max(0, tonumber(ARGV[1]) - last_leak)
-local leaked = (delta_ms / 1000) * tonumber(ARGV[3])
-queue_level = math.max(0, queue_level - leaked)
+
+local elapsed = now - last
+if elapsed < 0 then elapsed = 0 end
+level = math.max(0, level - (elapsed / 1000.0) * leak)
 
 local allowed = 0
-if queue_level + 1 <= tonumber(ARGV[2]) then
-    queue_level = queue_level + 1
+if level + 1 <= capacity then
+    level = level + 1
     allowed = 1
 end
 
-redis.call("HMSET", KEYS[1], "queue_level", queue_level, "last_leak", ARGV[1])
-redis.call("EXPIRE", KEYS[1], 3600)
+redis.call("HSET", KEYS[1], "level", level, "ts", now)
+local full_drain_ms = math.ceil((capacity / leak) * 1000)
+redis.call("PEXPIRE", KEYS[1], full_drain_ms + 1000)
 
-local remaining = math.floor(tonumber(ARGV[2]) - queue_level)
-if remaining < 0 then
-    remaining = 0
+-- Time until one slot frees up (when denied), else until the queue is empty.
+local reset
+if allowed == 0 then
+    reset = math.ceil((((level + 1) - capacity) / leak) * 1000)
+    if reset < 0 then reset = 0 end
+else
+    reset = math.ceil((level / leak) * 1000)
 end
-return {allowed, remaining}
+return { allowed, math.floor(capacity - level), reset }

@@ -1,24 +1,83 @@
-version: "3.9"
+# Local/demo stack: Redis, a demo upstream, and the middleware in front of it.
+#
+#   docker compose up --build
+#   curl -i http://localhost:8080/api/orders
+#
+# Scale the middleware to prove the limit is shared rather than per-instance:
+#   docker compose up --build --scale middleware=3
+
 services:
   redis:
-    image: redis:7-alpine
+    image: redis:7.4-alpine
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 256mb
+      # Rate limit keys all carry a TTL, so evicting the coldest one under
+      # memory pressure is preferable to refusing writes.
+      - --maxmemory-policy
+      - allkeys-lru
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 384M
 
   backend:
-    build: .
-    command: ["./demo-backend"]
-    ports:
-      - "8081:8081"
+    build:
+      context: .
+      target: runtime
+    command: ["/app/demo-backend"]
+    environment:
+      BACKEND_ADDR: ":8081"
+    expose:
+      - "8081"
+    restart: unless-stopped
 
   middleware:
-    build: .
-    command: ["./rate-limiter-server"]
+    build:
+      context: .
+      target: runtime
+      args:
+        VERSION: ${VERSION:-dev}
     ports:
       - "8080:8080"
     environment:
-      - BACKEND_URL=http://backend:8081
-      - REDIS_ADDR=redis:6379
+      REDIS_ADDR: redis:6379
+      BACKEND_URL: http://backend:8081
+      LOG_LEVEL: info
+      LOG_FORMAT: json
+      # Only set this when a real proxy fronts the service; an over-broad
+      # value here lets clients forge their own identity via X-Forwarded-For.
+      # TRUSTED_PROXY_CIDRS: "10.0.0.0/8"
     depends_on:
-      - redis
-      - backend
+      redis:
+        # `depends_on` alone only waits for the container to start, not for
+        # Redis to accept connections; the condition is what makes the wait
+        # meaningful.
+        condition: service_healthy
+      backend:
+        condition: service_started
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 256M
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cap_drop:
+      - ALL

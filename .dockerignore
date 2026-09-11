@@ -1,0 +1,32 @@
+# Keep the build context small and free of anything that could leak into an
+# image layer.
+.git
+.github
+.gitignore
+*.md
+!README.md
+Dockerfile
+.dockerignore
+docker-compose*.yml
+Makefile
+
+# Build output and local tooling
+bin/
+dist/
+*.exe
+*.out
+*.test
+coverage*
+*.cover
+
+# Editor / OS noise
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Docs and load-test assets are not needed to build the binary
+loadtest/
+docs/
+*.docx
+*.pdf

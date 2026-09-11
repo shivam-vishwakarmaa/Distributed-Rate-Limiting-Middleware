@@ -1,0 +1,48 @@
+# Configuration used only by the load tests.
+#
+# The limits are deliberately far above the offered load so that the numbers
+# measured are the cost of *making* a decision, not the cost of rejecting one.
+# The failover scenario relies on the same generous limits so that any 429 it
+# sees comes from the degraded fallback rather than from the limit itself.
+server:
+  addr: ":8080"
+  backend_url: "http://localhost:8081"
+  read_header_timeout_ms: 5000
+  shutdown_grace_ms: 5000
+  upstream_max_idle_conns: 2048
+
+redis:
+  addr: "localhost:6379"
+  dial_timeout_ms: 50
+  command_timeout_ms: 30
+  pool_size: 256
+  min_idle_conns: 32
+  key_prefix: "loadtest"
+
+circuit_breaker:
+  failure_threshold: 5
+  success_threshold: 2
+  open_duration_seconds: 5
+
+fallback:
+  max_entries: 100000
+  sweep_interval_ms: 30000
+
+limiter:
+  fail_open: true
+  hash_client_ids: true
+
+observability:
+  log_level: "warn"
+  log_format: "json"
+  metrics_enabled: true
+
+routes:
+  - path_prefix: "/api/load"
+    algorithm: "token_bucket"
+    capacity: 100000000
+    refill_per_second: 1000000
+  - path_prefix: "/"
+    algorithm: "fixed_window"
+    limit: 100000000
+    window_seconds: 60

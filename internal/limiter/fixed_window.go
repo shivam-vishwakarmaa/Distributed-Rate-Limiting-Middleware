@@ -2,8 +2,8 @@ package limiter
 
 import (
 	"context"
-	"fmt"
 	_ "embed"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -11,42 +11,52 @@ import (
 //go:embed scripts/fixed_window.lua
 var fixedWindowScript string
 
+// FixedWindowLimiter counts requests per discrete window. It is the cheapest
+// algorithm (one counter per client) but admits up to 2x the limit across a
+// window boundary.
 type FixedWindowLimiter struct {
-	client *redis.Client
+	client redis.Scripter
 	script *redis.Script
+	keys   KeyBuilder
 }
 
-func NewFixedWindowLimiter(client *redis.Client) *FixedWindowLimiter {
+// NewFixedWindowLimiter builds a fixed window limiter over the given client.
+func NewFixedWindowLimiter(client redis.Scripter, keys KeyBuilder) *FixedWindowLimiter {
 	return &FixedWindowLimiter{
 		client: client,
 		script: redis.NewScript(fixedWindowScript),
+		keys:   keys,
 	}
 }
 
+// Name implements Limiter.
+func (l *FixedWindowLimiter) Name() string { return string(nameFixedWindow) }
+
+const nameFixedWindow = "fixed_window"
+
+// Allow implements Limiter.
 func (l *FixedWindowLimiter) Allow(ctx context.Context, req CheckRequest) (*Result, error) {
-	key := fmt.Sprintf("ratelimit:fixed_window:%s:%s", req.RouteID, req.ClientID)
-	
-	res, err := l.script.Run(ctx, l.client, []string{key}, req.Limit, req.WindowSeconds).Result()
+	key := l.keys.Build(nameFixedWindow, req.RouteID, req.ClientID)
+
+	raw, err := l.script.Run(ctx, l.client, []string{key}, req.Limit, req.WindowSeconds).Result()
+	if err != nil {
+		return nil, err
+	}
+	allowed, count, resetMs, err := parseTriple(raw)
 	if err != nil {
 		return nil, err
 	}
 
-	resSlice, ok := res.([]interface{})
-	if !ok || len(resSlice) != 2 {
-		return nil, fmt.Errorf("unexpected script result format")
+	reset := time.Duration(resetMs) * time.Millisecond
+	res := &Result{
+		Allowed:    allowed == 1,
+		Remaining:  clampNonNegative(req.Limit - int(count)),
+		Limit:      req.Limit,
+		ResetAfter: reset,
+		Source:     SourceRedis,
 	}
-
-	allowedInt, _ := resSlice[0].(int64)
-	currentInt, _ := resSlice[1].(int64)
-
-	allowed := allowedInt == 1
-	remaining := req.Limit - int(currentInt)
-	if remaining < 0 {
-		remaining = 0
+	if !res.Allowed {
+		res.RetryAfter = reset
 	}
-
-	return &Result{
-		Allowed:   allowed,
-		Remaining: remaining,
-	}, nil
+	return res, nil
 }

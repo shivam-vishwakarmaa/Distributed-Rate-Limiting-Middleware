@@ -1,8 +1,35 @@
-project-1-rate-limiter-antigravity-prompt.md
+# Compiled binaries
+bin/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test and coverage output
+*.test
+*.out
+coverage.out
+coverage.html
+*.cover
+
+# Benchmark and load-test artifacts
+loadtest/results/*.json
+loadtest/results/*.csv
+
+# Local overrides
+config.local.yaml
+.env
+.env.*
+
+# Editor / OS
 .idea/
 .vscode/
-*.exe
-.go_tool/
-go.zip
-miniredis_server.go
+*.swp
+.DS_Store
+Thumbs.db
 
+# Go workspace
+go.work
+go.work.sum

@@ -2,10 +2,8 @@ package limiter
 
 import (
 	"context"
-	"fmt"
-	"time"
-
 	_ "embed"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -13,48 +11,66 @@ import (
 //go:embed scripts/token_bucket.lua
 var tokenBucketScript string
 
+const nameTokenBucket = "token_bucket"
+
+// TokenBucketLimiter accrues tokens at a fixed rate up to a capacity, letting
+// a client spend saved-up budget as a burst. It is the usual choice for public
+// APIs where occasional bursts are legitimate.
 type TokenBucketLimiter struct {
-	client  *redis.Client
+	client  redis.Scripter
 	script  *redis.Script
+	keys    KeyBuilder
 	nowFunc func() time.Time
 }
 
-func NewTokenBucketLimiter(client *redis.Client) *TokenBucketLimiter {
+// NewTokenBucketLimiter builds a token bucket limiter.
+func NewTokenBucketLimiter(client redis.Scripter, keys KeyBuilder) *TokenBucketLimiter {
 	return &TokenBucketLimiter{
 		client:  client,
 		script:  redis.NewScript(tokenBucketScript),
+		keys:    keys,
 		nowFunc: time.Now,
 	}
 }
 
-func (l *TokenBucketLimiter) SetNowFunc(f func() time.Time) {
-	l.nowFunc = f
-}
+// SetNowFunc overrides the clock. Tests use it to advance time deterministically.
+func (l *TokenBucketLimiter) SetNowFunc(f func() time.Time) { l.nowFunc = f }
 
+// Name implements Limiter.
+func (l *TokenBucketLimiter) Name() string { return nameTokenBucket }
+
+// Allow implements Limiter.
 func (l *TokenBucketLimiter) Allow(ctx context.Context, req CheckRequest) (*Result, error) {
-	key := fmt.Sprintf("ratelimit:token_bucket:%s:%s", req.RouteID, req.ClientID)
+	key := l.keys.Build(nameTokenBucket, req.RouteID, req.ClientID)
+	nowMs := l.nowFunc().UnixMilli()
 
-	now := l.nowFunc()
-	nowMs := now.UnixMilli()
-
-	res, err := l.script.Run(ctx, l.client, []string{key}, nowMs, req.Capacity, req.RefillPerSecond).Result()
+	raw, err := l.script.Run(ctx, l.client, []string{key},
+		nowMs, req.Capacity, req.RefillPerSecond).Result()
+	if err != nil {
+		return nil, err
+	}
+	allowed, tokens, resetMs, err := parseTriple(raw)
 	if err != nil {
 		return nil, err
 	}
 
-	resSlice, ok := res.([]interface{})
-	if !ok || len(resSlice) != 2 {
-		return nil, fmt.Errorf("unexpected script result format")
+	res := &Result{
+		Allowed:   allowed == 1,
+		Remaining: clampNonNegative(int(tokens)),
+		Limit:     req.Capacity,
+		Source:    SourceRedis,
 	}
-
-	allowedInt, _ := resSlice[0].(int64)
-	tokensInt, _ := resSlice[1].(int64)
-
-	allowed := allowedInt == 1
-	remaining := int(tokensInt)
-
-	return &Result{
-		Allowed:   allowed,
-		Remaining: remaining,
-	}, nil
+	// ResetAfter for a bucket is the time to refill completely, which is what
+	// a client needs in order to plan a full-size burst.
+	if req.RefillPerSecond > 0 {
+		missing := float64(req.Capacity - int(tokens))
+		if missing < 0 {
+			missing = 0
+		}
+		res.ResetAfter = time.Duration(missing / req.RefillPerSecond * float64(time.Second))
+	}
+	if !res.Allowed {
+		res.RetryAfter = time.Duration(resetMs) * time.Millisecond
+	}
+	return res, nil
 }

@@ -1,21 +1,84 @@
+# Distributed Rate Limiting Middleware configuration.
+#
+# Precedence: defaults < this file < environment variables.
+# Every key below can be overridden with an underscore-joined, upper-cased
+# environment variable (server.addr -> SERVER_ADDR, redis.addr -> REDIS_ADDR).
+
+server:
+  addr: ":8080"
+  backend_url: "http://localhost:8081"
+  # Bounded read/write deadlines. read_header_timeout is what closes the
+  # Slowloris hole left open by an unconfigured http.Server.
+  read_header_timeout_ms: 5000
+  read_timeout_ms: 15000
+  write_timeout_ms: 15000
+  idle_timeout_ms: 60000
+  # How long in-flight requests get to drain on SIGTERM.
+  shutdown_grace_ms: 15000
+  max_header_bytes: 1048576
+  upstream_timeout_ms: 30000
+  upstream_max_idle_conns: 512
+  # X-Forwarded-For is only honoured when the immediate peer is listed here.
+  # Leave empty when clients connect directly. Example: "10.0.0.0/8,172.16.0.0/12"
+  trusted_proxy_cidrs: ""
+
 redis:
   addr: "localhost:6379"
+  password: ""
+  db: 0
+  # Tight timeouts: a check that takes longer than this is worse than no check,
+  # so fail fast and let the circuit breaker shed to the local fallback.
   dial_timeout_ms: 50
   command_timeout_ms: 30
+  pool_size: 0        # 0 => go-redis default (10 * GOMAXPROCS)
+  min_idle_conns: 8
+  max_retries: 0      # retries add tail latency; the breaker handles failure
+  key_prefix: "ratelimit"
 
 circuit_breaker:
+  # Consecutive Redis failures before the circuit opens.
   failure_threshold: 5
+  # Consecutive successful half-open probes before it closes again.
+  success_threshold: 2
+  # How long to stay open before allowing a single probe through.
   open_duration_seconds: 10
 
+fallback:
+  # Hard ceiling on tracked clients, so an outage plus a spray of unique keys
+  # cannot exhaust memory. Stale buckets are evicted first.
+  max_entries: 100000
+  sweep_interval_ms: 30000
+
+limiter:
+  # When both Redis and the fallback fail, admit (true) or reject (false).
+  fail_open: true
+  # Store a truncated SHA-256 of the client identity rather than the raw
+  # API key, bounding key length and keeping secrets out of the keyspace.
+  hash_client_ids: true
+
+observability:
+  log_level: "info"    # debug | info | warn | error
+  log_format: "json"   # json | text
+  metrics_enabled: true
+
+# Routes are matched by longest path prefix. A catch-all "/" route is required
+# so that no request can escape the limiter.
 routes:
   - path_prefix: "/api/orders"
     algorithm: "sliding_window_log"
     limit: 100
     window_seconds: 60
+
   - path_prefix: "/api/search"
     algorithm: "token_bucket"
     capacity: 20
     refill_per_second: 5
+
+  - path_prefix: "/api/exports"
+    algorithm: "leaky_bucket"
+    capacity: 10
+    refill_per_second: 2
+
   - path_prefix: "/"
     algorithm: "fixed_window"
     limit: 1000
