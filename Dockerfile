@@ -2,7 +2,7 @@
 
 # ---- build ----------------------------------------------------------------
 # Pinned by minor version so a rebuild is reproducible; bump deliberately.
-FROM golang:1.24-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 WORKDIR /src
 
